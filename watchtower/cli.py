@@ -64,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--output", "-o", default=None, help="Optional output file path.")
     scan_p.add_argument(
         "--fail-on",
+        type=str.upper,
         choices=("CRITICAL", "HIGH", "MEDIUM", "LOW"),
         default=None,
         help="Exit with code 2 if any finding meets or exceeds this severity.",
@@ -86,6 +87,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "scan":
+        if args.max_files < 1:
+            print("error: --max-files must be at least 1", file=sys.stderr)
+            return 1
+
         scanner = WatchtowerScanner()
         try:
             report = scanner.scan(target_path=args.path, max_files=args.max_files)
@@ -101,8 +106,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             rendered = _render_table(report)
 
         if args.output:
-            with open(args.output, "w", encoding="utf-8") as f:
-                f.write(rendered + "\n")
+            try:
+                with open(args.output, "w", encoding="utf-8") as f:
+                    f.write(rendered + "\n")
+            except OSError as exc:
+                print(f"error: failed to write output file '{args.output}': {exc}", file=sys.stderr)
+                return 1
         else:
             print(rendered)
 

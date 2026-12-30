@@ -1,10 +1,11 @@
 # Watchtower
 
+[![CI](https://github.com/Bastion-Lab/watchtower/actions/workflows/ci.yml/badge.svg)](https://github.com/Bastion-Lab/watchtower/actions/workflows/ci.yml)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)
 ![Dependencies: none](https://img.shields.io/badge/dependencies-none-lightgrey)
 
-Zero dependency Python CLI for auditing repositories and workspaces for Shadow AI usage, unsafe model checkpoints, misconfigured MCP servers, and hardcoded AI credentials.
+Zero-dependency Python CLI by [BastionLab](https://bastionlabsecurity.com) for auditing repositories and workspaces for Shadow AI SDKs, misconfigured MCP servers, unsafe model checkpoints (zero-execution static inspection for Pickle, Keras, ONNX, and SafeTensors), and hardcoded AI credentials.
 
 ## Installation
 
@@ -28,7 +29,7 @@ cd watchtower
 pip install -e ".[dev]"
 ```
 
-Requires Python 3.10 or newer. Runtime uses only the Python standard library.
+Requires Python 3.10 or newer. Runtime uses only the Python standard library — zero external dependencies, zero GPU, zero network calls.
 
 ## Quickstart
 
@@ -54,14 +55,16 @@ WT-SDK-005   LOW       llm_sdk              app/agent.py:1                     A
 
 ## What It Scans
 
-| Category | Targets | Severity |
+| Category | Targets & Static Checks | Severity |
 | --- | --- | --- |
-| `mcp_server` | `.cursor/mcp.json`, `.vscode/mcp.json`, `mcp.json`, `claude_desktop_config.json` (shell exec, `npx -y`, plaintext env keys) | `MEDIUM` / `HIGH` / `CRITICAL` |
-| `model_weight` | `.pt`, `.pth`, `.pkl`, `.h5`, `.keras`, `.onnx`, `.bin`, `.safetensors`, `.gguf` | `LOW` / `MEDIUM` / `HIGH` |
-| `llm_sdk` | OpenAI, Anthropic, Google GenAI, Transformers, LangChain, LangGraph, CrewAI, LiteLLM, FastMCP, vLLM, Ollama | `LOW` |
-| `exposed_secret` | AI provider API keys, AWS access key IDs, GitHub tokens, Hugging Face tokens | `CRITICAL` |
+| `mcp_server` | `.cursor/mcp.json`, `.vscode/mcp.json`, `.windsurf/mcp.json`, `.mcp.json`, `mcp.json`, `mcp_config.json`, `mcp_servers.json`, `claude_desktop_config.json` (shell exec, `npx -y`, plaintext env keys) | `MEDIUM` / `HIGH` / `CRITICAL` |
+| `model_weight` | Zero-execution audit + SHA-256 digest (<=64 MB): Pickle/PyTorch opcodes (`.pt`, `.pth`, `.pkl`, `.bin`), Keras Lambda layers (`.keras`, `.h5`), ONNX `external_data` path traversal (`.onnx`), SafeTensors header verification (`.safetensors`), GGUF inventory (`.gguf`) | `LOW` / `MEDIUM` / `HIGH` / `CRITICAL` |
+| `llm_sdk` | OpenAI, Anthropic, Google GenAI, Transformers, LangChain, LangGraph, CrewAI, LiteLLM, MCP SDK, FastMCP, vLLM, Ollama | `LOW` |
+| `exposed_secret` | Anthropic, OpenAI, Google AI / Gemini, AWS access key IDs, GitHub tokens, Hugging Face tokens (in source and `.env` files, excluding `.env.example`/`.sample`/`.template`/`.dist`) | `CRITICAL` |
 | `high_risk_drift` | Automated credit scoring, hiring screening, biometric or clinical triage patterns | `HIGH` |
 | `prohibited_practice` | Prohibited AI capability indicators requiring legal review | `CRITICAL` |
+
+Model files are **never loaded or executed** (`pickle.load` and `torch.load` are never called).
 
 ## CLI Options and Exit Codes
 
@@ -73,7 +76,7 @@ watchtower --version
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Scan completed with no findings meeting `--fail-on` |
-| `1` | Invalid path or runtime error |
+| `1` | Invalid path, invalid options, or output write error |
 | `2` | One or more findings met or exceeded `--fail-on` |
 
 ## CI Integration (GitHub Actions and SARIF)
@@ -109,6 +112,15 @@ report = WatchtowerScanner().scan("./repo")
 print(report.safety_rating, report.counts)
 sarif = report.to_sarif()
 ```
+
+## BastionLab Open-Source Stack
+
+| Project | Role | License |
+| --- | --- | --- |
+| **Watchtower** (this repo) | Zero-dependency static scanner for Shadow AI, MCP configs & model checkpoints | Apache-2.0 |
+| **[`bastionlab-guard`](https://pypi.org/project/bastionlab-guard/)** (`pip install bastionlab-guard`) | Local CPU-first runtime guardrails for prompts, RAG docs & MCP/shell tool calls | Apache-2.0 |
+| **[Open Security Models](https://huggingface.co/BastionLab)** | `Bastion-Sentinel`, `Bastion-Router` & `Bastion-Shell-Guard` on Hugging Face ([Demo Space](https://huggingface.co/spaces/BastionLab/bastion-sentinel-demo)) | Apache-2.0 |
+| **[Documentation](https://bastionlabsecurity.com/docs)** | SDK reference, CLI guide, MCP policy & CPU benchmarks | — |
 
 ## Testing
 

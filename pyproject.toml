@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "watchtower-ai"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency CLI scanner for Shadow AI, model checkpoints, MCP server configs, and hardcoded AI secrets."
 readme = "README.md"
 authors = [
-    { name = "Watchtower Contributors", email = "contributors@users.noreply.github.com" }
+    { name = "BastionLab Security", email = "info@bastionlabsecurity.com" }
 ]
 license = { text = "Apache-2.0" }
 classifiers = [
@@ -30,14 +30,26 @@ keywords = [
     "mcp",
     "safetensors",
     "pickle",
+    "onnx",
     "sarif",
     "supply-chain",
+    "eu-ai-act",
+    "llm-security",
+    "bastionlab",
 ]
 requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=7.4.0"]
+
+[project.urls]
+Homepage = "https://bastionlabsecurity.com"
+Repository = "https://github.com/Bastion-Lab/watchtower"
+Documentation = "https://bastionlabsecurity.com/docs"
+Issues = "https://github.com/Bastion-Lab/watchtower/issues"
+"Guardrails SDK (PyPI)" = "https://pypi.org/project/bastionlab-guard/"
+"Open Models (Hugging Face)" = "https://huggingface.co/BastionLab"
 
 [project.scripts]
 watchtower = "watchtower.cli:main"

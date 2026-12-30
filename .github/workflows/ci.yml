@@ -23,5 +23,6 @@ jobs:
       - name: Smoke test CLI
         run: |
           watchtower --version
+          watchtower scan . --fail-on HIGH
           watchtower scan . --format json > /dev/null
           watchtower scan . --format sarif > /dev/null

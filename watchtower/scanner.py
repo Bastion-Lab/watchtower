@@ -3,22 +3,30 @@ Watchtower: Shadow AI, Model Checkpoint & MCP Server Inventory Scanner.
 
 Zero-dependency pure-stdlib scanner that walks local repositories or workspaces
 to surface:
-- MCP server configs (.cursor/mcp.json, claude_desktop_config.json, mcp.json, .vscode/mcp.json)
-- Model checkpoints (.pt, .pth, .pkl, .h5, .keras, .onnx, .bin, .safetensors, .gguf)
-- Unmediated LLM/Agent SDK imports (OpenAI, Anthropic, Google GenAI, LangChain, CrewAI, LiteLLM, etc.)
-- Hardcoded AI provider and cloud credentials
+- MCP server configs (.cursor/mcp.json, .vscode/mcp.json, .windsurf/mcp.json, .mcp.json, mcp.json, mcp_config.json, claude_desktop_config.json)
+- Model checkpoints (.pt, .pth, .pkl, .h5, .keras, .onnx, .bin, .safetensors, .gguf) with zero-execution static auditing
+- Unmediated LLM/Agent SDK imports (OpenAI, Anthropic, Google GenAI, LangChain, CrewAI, LiteLLM, MCP, etc.)
+- Hardcoded AI provider and cloud credentials (including .env files)
 - Risk-tier drift indicators (high-risk and prohibited AI capability patterns)
 """
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
+import pickletools
 import re
+import struct
 import time
+import zipfile
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+from watchtower._version import __version__
+
+REPO_URL = "https://github.com/Bastion-Lab/watchtower"
 
 SKIP_DIRS = {
     ".git",
@@ -83,14 +91,44 @@ MODEL_EXTENSIONS: Dict[str, Tuple[str, str, str]] = {
     ),
 }
 
+DANGEROUS_PICKLE_GLOBALS = {
+    "os.system",
+    "posix.system",
+    "nt.system",
+    "subprocess.Popen",
+    "subprocess.run",
+    "subprocess.call",
+    "subprocess.check_output",
+    "builtins.eval",
+    "builtins.exec",
+    "builtins.__import__",
+    "builtins.getattr",
+    "webbrowser.open",
+    "socket.socket",
+    "urllib.request.urlopen",
+    "runpy.run_module",
+    "importlib.import_module",
+    "marshal.loads",
+    "commands.getoutput",
+}
+
 MCP_FILENAMES = {
     "mcp.json",
+    ".mcp.json",
+    "mcp_config.json",
     "mcp_servers.json",
     "claude_desktop_config.json",
 }
 
+ENV_EXCLUDED_SUFFIXES = (".example", ".sample", ".template", ".dist")
+
 CODE_EXTENSIONS = {".py", ".ts", ".tsx", ".js", ".jsx", ".yaml", ".yml", ".toml"}
 MAX_TEXT_BYTES = 512 * 1024
+MAX_HASH_BYTES = 64 * 1024 * 1024
+MAX_PICKLE_BYTES = 8 * 1024 * 1024
+MAX_KERAS_CONFIG_BYTES = 4 * 1024 * 1024
+MAX_BINARY_PEEK_BYTES = 2 * 1024 * 1024
+MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
 
 SDK_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     ("OpenAI SDK", re.compile(r"(?:\bfrom\s+openai\b|\bimport\s+openai\b|['\"]openai['\"])")),
@@ -100,12 +138,15 @@ SDK_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     ("LangChain / LangGraph", re.compile(r"(?:\bfrom\s+langchain\b|\bimport\s+langchain\b|\bfrom\s+langgraph\b|\bimport\s+langgraph\b)")),
     ("CrewAI Agent Framework", re.compile(r"(?:\bfrom\s+crewai\b|\bimport\s+crewai\b)")),
     ("LiteLLM Router", re.compile(r"(?:\bfrom\s+litellm\b|\bimport\s+litellm\b)")),
+    ("MCP SDK", re.compile(r"(?:\bfrom\s+mcp\b|\bimport\s+mcp\b|['\"]@modelcontextprotocol/sdk['\"])")),
     ("FastMCP Server/Client", re.compile(r"(?:\bfrom\s+fastmcp\b|\bmcp\.server\b|\bModelContextProtocol\b)")),
     ("vLLM / Ollama Runtime", re.compile(r"(?:\bfrom\s+vllm\b|\bimport\s+ollama\b|http://(?:localhost|127\.0\.0\.1):11434)")),
 ]
 
 SECRET_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
-    ("OpenAI / Live API Key", re.compile(r"\bsk-(?:live-|proj-)?[A-Za-z0-9_-]{20,}\b")),
+    ("Anthropic API Key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
+    ("OpenAI / Live API Key", re.compile(r"\bsk-(?:live-|proj-)?(?!ant-)[A-Za-z0-9_-]{20,}\b")),
+    ("Google AI / Gemini API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("AWS Access Key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("GitHub Personal Access Token", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
     ("Hugging Face Token", re.compile(r"\bhf_[A-Za-z0-9]{18,}\b")),
@@ -137,12 +178,93 @@ PROHIBITED_PRACTICE_PATTERNS: List[Tuple[str, re.Pattern[str], str]] = [
     ),
 ]
 
+ONNX_SUSPICIOUS_PATHS = (b"../", b"..\\", b"/etc/", b"/root/", b"/proc/")
+KERAS_LAMBDA_RE = re.compile(rb'"class_name"\s*:\s*"Lambda"')
+
 SEVERITY_TO_SARIF_LEVEL: Dict[str, str] = {
     "CRITICAL": "error",
     "HIGH": "error",
     "MEDIUM": "warning",
     "LOW": "note",
 }
+
+
+def _sha256_file(abs_path: str) -> Optional[str]:
+    try:
+        digest = hashlib.sha256()
+        with open(abs_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _scan_pickle_bytes(data: bytes) -> List[str]:
+    """Inspect a pickle byte stream without executing any opcodes."""
+    found: List[str] = []
+    seen = set()
+    str_stack: List[str] = []
+    memo: Dict[Any, str] = {}
+    last_str: Optional[str] = None
+
+    try:
+        for opcode, arg, _pos in pickletools.genops(io.BytesIO(data)):
+            name = opcode.name
+            if name in ("SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "UNICODE", "STRING", "SHORT_BINSTRING", "BINSTRING"):
+                if isinstance(arg, bytes):
+                    val = arg.decode("utf-8", errors="ignore")
+                elif isinstance(arg, str):
+                    val = arg
+                else:
+                    val = ""
+                str_stack.append(val)
+                if len(str_stack) > 64:
+                    str_stack.pop(0)
+                last_str = val
+            elif name in ("PUT", "BINPUT", "LONG_BINPUT"):
+                if last_str is not None:
+                    memo[arg] = last_str
+            elif name == "MEMOIZE":
+                if last_str is not None:
+                    memo[len(memo)] = last_str
+            elif name in ("GET", "BINGET", "LONG_BINGET"):
+                if arg in memo:
+                    val = memo[arg]
+                    str_stack.append(val)
+                    if len(str_stack) > 64:
+                        str_stack.pop(0)
+                    last_str = val
+            elif name == "GLOBAL" and isinstance(arg, str):
+                parts = arg.split()
+                if len(parts) == 2:
+                    sym = f"{parts[0]}.{parts[1]}"
+                    if sym in DANGEROUS_PICKLE_GLOBALS and sym not in seen:
+                        seen.add(sym)
+                        found.append(sym)
+            elif name == "STACK_GLOBAL" and len(str_stack) >= 2:
+                attr = str_stack.pop()
+                mod = str_stack.pop()
+                sym = f"{mod}.{attr}"
+                if sym in DANGEROUS_PICKLE_GLOBALS and sym not in seen:
+                    seen.add(sym)
+                    found.append(sym)
+                last_str = None
+    except Exception:
+        # Truncated or malformed pickle streams still return any symbols already discovered.
+        pass
+
+    return found
+
+
+def _contains_keras_lambda(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        if obj.get("class_name") == "Lambda":
+            return True
+        return any(_contains_keras_lambda(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_contains_keras_lambda(item) for item in obj)
+    return False
 
 
 @dataclass
@@ -186,7 +308,7 @@ class WatchtowerReport:
             "scan_duration_ms": self.scan_duration_ms,
         }
 
-    def to_sarif(self, tool_version: str = "0.1.0") -> Dict[str, Any]:
+    def to_sarif(self, tool_version: str = __version__) -> Dict[str, Any]:
         """Serialize findings as a valid SARIF 2.1.0 report for CI / code scanning."""
         rules_seen: Dict[str, Dict[str, Any]] = {}
         results: List[Dict[str, Any]] = []
@@ -233,6 +355,7 @@ class WatchtowerReport:
                         "driver": {
                             "name": "Watchtower",
                             "version": tool_version,
+                            "informationUri": REPO_URL,
                             "rules": list(rules_seen.values()),
                         }
                     },
@@ -258,6 +381,126 @@ def _grade_from_posture(posture: float) -> str:
 
 class WatchtowerScanner:
     """Discovers Shadow AI, unpinned MCP servers, unsafe model weights, and exposed secrets."""
+
+    def _inspect_model_weight(self, abs_path: str, rel_path: str, ext: str, assets: List[WatchtowerAsset]) -> None:
+        severity, reason, remediation = MODEL_EXTENSIONS[ext]
+        size_bytes = os.path.getsize(abs_path) if os.path.isfile(abs_path) else 0
+        metadata: Dict[str, Any] = {"extension": ext, "size_bytes": size_bytes}
+
+        if os.path.isfile(abs_path) and size_bytes <= MAX_HASH_BYTES:
+            digest = _sha256_file(abs_path)
+            if digest:
+                metadata["sha256"] = digest
+
+        if os.path.isfile(abs_path) and size_bytes > 0:
+            if ext in (".pkl", ".pt", ".pth", ".bin"):
+                dangerous: List[str] = []
+                seen = set()
+                try:
+                    if zipfile.is_zipfile(abs_path):
+                        with zipfile.ZipFile(abs_path, "r") as zf:
+                            for member in zf.namelist():
+                                if member.lower().endswith(".pkl"):
+                                    with zf.open(member, "r") as mf:
+                                        payload = mf.read(MAX_PICKLE_BYTES)
+                                    for sym in _scan_pickle_bytes(payload):
+                                        if sym not in seen:
+                                            seen.add(sym)
+                                            dangerous.append(sym)
+                    else:
+                        with open(abs_path, "rb") as f:
+                            payload = f.read(MAX_PICKLE_BYTES)
+                        dangerous = _scan_pickle_bytes(payload)
+                except Exception:
+                    pass
+
+                if dangerous:
+                    severity = "CRITICAL"
+                    reason = f"Dangerous pickle opcodes detected without execution: {', '.join(dangerous)}"
+                    remediation = "Quarantine this checkpoint, do not load it with pickle/torch.load, and rebuild weights in SafeTensors."
+                    metadata["dangerous_opcodes"] = dangerous
+
+            elif ext == ".safetensors":
+                header_ok = False
+                tensor_count = 0
+                try:
+                    if size_bytes >= 8:
+                        with open(abs_path, "rb") as f:
+                            header_len = struct.unpack("<Q", f.read(8))[0]
+                            max_allowed = min(MAX_SAFETENSORS_HEADER_BYTES, size_bytes - 8)
+                            if 0 < header_len <= max_allowed:
+                                header_bytes = f.read(header_len)
+                                header_obj = json.loads(header_bytes.decode("utf-8"))
+                                if isinstance(header_obj, dict):
+                                    tensor_count = sum(1 for k in header_obj if k != "__metadata__")
+                                    header_ok = True
+                except Exception:
+                    header_ok = False
+
+                if header_ok:
+                    severity = "LOW"
+                    reason = f"Zero-execution SafeTensors header verified ({tensor_count} tensors)"
+                    metadata["tensor_count"] = tensor_count
+                else:
+                    severity = "MEDIUM"
+                    reason = "Malformed or unverified SafeTensors header"
+                    remediation = "Verify checkpoint provenance and format integrity before loading."
+
+            elif ext == ".keras":
+                found_lambda = False
+                try:
+                    if zipfile.is_zipfile(abs_path):
+                        with zipfile.ZipFile(abs_path, "r") as zf:
+                            if "config.json" in zf.namelist():
+                                with zf.open("config.json", "r") as cf:
+                                    raw_cfg = cf.read(MAX_KERAS_CONFIG_BYTES)
+                                try:
+                                    cfg_obj = json.loads(raw_cfg.decode("utf-8", errors="replace"))
+                                    found_lambda = _contains_keras_lambda(cfg_obj)
+                                except Exception:
+                                    found_lambda = bool(KERAS_LAMBDA_RE.search(raw_cfg))
+                except Exception:
+                    found_lambda = False
+
+                if found_lambda:
+                    severity = "CRITICAL"
+                    reason = "Keras archive contains Lambda layer (arbitrary bytecode execution risk)"
+                    remediation = "Remove untrusted Lambda layers and re-export weights to SafeTensors."
+
+            elif ext == ".h5":
+                try:
+                    with open(abs_path, "rb") as f:
+                        peek = f.read(MAX_BINARY_PEEK_BYTES)
+                    if b'"class_name": "Lambda"' in peek or b'"class_name":"Lambda"' in peek:
+                        severity = "CRITICAL"
+                        reason = "HDF5 Keras archive contains Lambda layer (arbitrary bytecode execution risk)"
+                        remediation = "Remove untrusted Lambda layers and re-export weights to SafeTensors."
+                except OSError:
+                    pass
+
+            elif ext == ".onnx":
+                try:
+                    with open(abs_path, "rb") as f:
+                        peek = f.read(MAX_BINARY_PEEK_BYTES)
+                    if b"external_data" in peek and any(marker in peek for marker in ONNX_SUSPICIOUS_PATHS):
+                        severity = "HIGH"
+                        reason = "ONNX graph references suspicious external_data path"
+                        remediation = "Inspect external tensor location metadata and reject traversal or absolute paths."
+                except OSError:
+                    pass
+
+        assets.append(
+            WatchtowerAsset(
+                id=f"WT-MOD-{len(assets) + 1:03d}",
+                category="model_weight",
+                name=os.path.basename(abs_path),
+                file_path=rel_path,
+                severity=severity,
+                risk_reason=reason,
+                remediation=remediation,
+                metadata=metadata,
+            )
+        )
 
     def _inspect_mcp_file(self, abs_path: str, rel_path: str, assets: List[WatchtowerAsset]) -> None:
         try:
@@ -315,7 +558,14 @@ class WatchtowerScanner:
                 )
             )
 
-    def _scan_text_file(self, abs_path: str, rel_path: str, assets: List[WatchtowerAsset]) -> None:
+    def _scan_text_file(
+        self,
+        abs_path: str,
+        rel_path: str,
+        assets: List[WatchtowerAsset],
+        *,
+        secrets_only: bool = False,
+    ) -> None:
         try:
             if os.path.getsize(abs_path) > MAX_TEXT_BYTES:
                 return
@@ -328,7 +578,39 @@ class WatchtowerScanner:
         is_test_file = "/tests/" in f"/{lower_rel}" or os.path.basename(lower_rel).startswith("test_")
         is_scanner_self = "/watchtower/" in f"/{lower_rel}"
 
+        if is_test_file or is_scanner_self:
+            return
+
         lines = content.splitlines()
+        for secret_name, spattern in SECRET_PATTERNS:
+            for idx, line in enumerate(lines, start=1):
+                m = spattern.search(line)
+                if m:
+                    tok = m.group(0)
+                    if (
+                        "0123456789" in tok
+                        or "example" in line.lower()
+                        or "dummy" in line.lower()
+                        or "placeholder" in line.lower()
+                    ):
+                        continue
+                    assets.append(
+                        WatchtowerAsset(
+                            id=f"WT-SEC-{len(assets) + 1:03d}",
+                            category="exposed_secret",
+                            name=secret_name,
+                            file_path=rel_path,
+                            line=idx,
+                            severity="CRITICAL",
+                            risk_reason=f"Hardcoded high-entropy token ({tok[:6]}...{tok[-4:]}) found in source tree",
+                            remediation="Revoke exposed token immediately and migrate credentials to environment variables or a secret vault.",
+                        )
+                    )
+                    break
+
+        if secrets_only:
+            return
+
         for sdk_name, pattern in SDK_PATTERNS:
             for idx, line in enumerate(lines, start=1):
                 if pattern.search(line):
@@ -346,68 +628,41 @@ class WatchtowerScanner:
                     )
                     break
 
-        if not is_test_file and not is_scanner_self:
-            for secret_name, spattern in SECRET_PATTERNS:
-                for idx, line in enumerate(lines, start=1):
-                    m = spattern.search(line)
-                    if m:
-                        tok = m.group(0)
-                        if (
-                            "0123456789" in tok
-                            or "example" in line.lower()
-                            or "dummy" in line.lower()
-                            or "placeholder" in line.lower()
-                        ):
-                            continue
-                        assets.append(
-                            WatchtowerAsset(
-                                id=f"WT-SEC-{len(assets) + 1:03d}",
-                                category="exposed_secret",
-                                name=secret_name,
-                                file_path=rel_path,
-                                line=idx,
-                                severity="CRITICAL",
-                                risk_reason=f"Hardcoded high-entropy token ({tok[:6]}...{tok[-4:]}) found in source tree",
-                                remediation="Revoke exposed token immediately and migrate credentials to environment variables or a secret vault.",
-                            )
+        for drift_title, dpat, drift_ref in HIGH_RISK_DRIFT_PATTERNS:
+            for idx, line in enumerate(lines, start=1):
+                match = dpat.search(line)
+                if match:
+                    assets.append(
+                        WatchtowerAsset(
+                            id=f"WT-DRIFT-{len(assets) + 1:03d}",
+                            category="high_risk_drift",
+                            name=drift_title,
+                            file_path=rel_path,
+                            line=idx,
+                            severity="HIGH",
+                            risk_reason=f"Potential high-risk scope indicator (`{match.group(0)}`): {drift_ref}",
+                            remediation="Document the AI workflow, confirm risk classification, and add human-oversight and policy gates.",
                         )
-                        break
+                    )
+                    break
 
-            for drift_title, dpat, drift_ref in HIGH_RISK_DRIFT_PATTERNS:
-                for idx, line in enumerate(lines, start=1):
-                    match = dpat.search(line)
-                    if match:
-                        assets.append(
-                            WatchtowerAsset(
-                                id=f"WT-DRIFT-{len(assets) + 1:03d}",
-                                category="high_risk_drift",
-                                name=drift_title,
-                                file_path=rel_path,
-                                line=idx,
-                                severity="HIGH",
-                                risk_reason=f"Potential high-risk scope indicator (`{match.group(0)}`): {drift_ref}",
-                                remediation="Document the AI workflow, confirm risk classification, and add human-oversight and policy gates.",
-                            )
+        for ban_title, bpat, ban_ref in PROHIBITED_PRACTICE_PATTERNS:
+            for idx, line in enumerate(lines, start=1):
+                match = bpat.search(line)
+                if match:
+                    assets.append(
+                        WatchtowerAsset(
+                            id=f"WT-BAN-{len(assets) + 1:03d}",
+                            category="prohibited_practice",
+                            name=ban_title,
+                            file_path=rel_path,
+                            line=idx,
+                            severity="CRITICAL",
+                            risk_reason=f"Flagged prohibited practice indicator (`{match.group(0)}`): {ban_ref}",
+                            remediation="Pause deployment of this feature and escalate for legal and compliance review.",
                         )
-                        break
-
-            for ban_title, bpat, ban_ref in PROHIBITED_PRACTICE_PATTERNS:
-                for idx, line in enumerate(lines, start=1):
-                    match = bpat.search(line)
-                    if match:
-                        assets.append(
-                            WatchtowerAsset(
-                                id=f"WT-BAN-{len(assets) + 1:03d}",
-                                category="prohibited_practice",
-                                name=ban_title,
-                                file_path=rel_path,
-                                line=idx,
-                                severity="CRITICAL",
-                                risk_reason=f"Flagged prohibited practice indicator (`{match.group(0)}`): {ban_ref}",
-                                remediation="Pause deployment of this feature and escalate for legal and compliance review.",
-                            )
-                        )
-                        break
+                    )
+                    break
 
     def scan(self, target_path: str = ".", max_files: int = 2500) -> WatchtowerReport:
         t0 = time.perf_counter()
@@ -427,24 +682,17 @@ class WatchtowerScanner:
             norm_path = abs_file.replace("\\", "/").lower()
 
             if ext in MODEL_EXTENSIONS:
-                sev, reason, rem = MODEL_EXTENSIONS[ext]
-                size_bytes = os.path.getsize(abs_file) if os.path.isfile(abs_file) else 0
-                assets.append(
-                    WatchtowerAsset(
-                        id=f"WT-MOD-{len(assets) + 1:03d}",
-                        category="model_weight",
-                        name=os.path.basename(abs_file),
-                        file_path=rel_path,
-                        severity=sev,
-                        risk_reason=reason,
-                        remediation=rem,
-                        metadata={"extension": ext, "size_bytes": size_bytes},
-                    )
-                )
+                self._inspect_model_weight(abs_file, rel_path, ext, assets)
                 return
 
-            if fname in MCP_FILENAMES or (ext == ".json" and ("/.cursor/" in norm_path or "/.vscode/" in norm_path)):
+            if fname in MCP_FILENAMES or (
+                ext == ".json" and any(d in norm_path for d in ("/.cursor/", "/.vscode/", "/.windsurf/"))
+            ):
                 self._inspect_mcp_file(abs_file, rel_path, assets)
+                return
+
+            if (fname == ".env" or fname.startswith(".env.")) and not fname.endswith(ENV_EXCLUDED_SUFFIXES):
+                self._scan_text_file(abs_file, rel_path, assets, secrets_only=True)
                 return
 
             if ext in CODE_EXTENSIONS:
