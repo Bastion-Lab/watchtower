@@ -1,6 +1,7 @@
 # Watchtower
 
 [![CI](https://github.com/Bastion-Lab/watchtower/actions/workflows/ci.yml/badge.svg)](https://github.com/Bastion-Lab/watchtower/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/watchtower-ai)](https://pypi.org/project/watchtower-ai/)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)
 ![Dependencies: none](https://img.shields.io/badge/dependencies-none-lightgrey)
@@ -9,16 +10,16 @@ Zero-dependency Python CLI by [BastionLab](https://bastionlabsecurity.com) for a
 
 ## Installation
 
-Install directly from GitHub:
+Install from PyPI:
 
 ```bash
-pip install git+https://github.com/Bastion-Lab/watchtower.git
+pip install watchtower-ai
 ```
 
 Or isolate it with `pipx`:
 
 ```bash
-pipx install git+https://github.com/Bastion-Lab/watchtower.git
+pipx install watchtower-ai
 ```
 
 For local development:
@@ -95,7 +96,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install git+https://github.com/Bastion-Lab/watchtower.git
+      - run: pip install watchtower-ai
       - run: watchtower scan . --format sarif --output watchtower.sarif --fail-on HIGH
       - if: always()
         uses: github/codeql-action/upload-sarif@v3
@@ -117,7 +118,7 @@ sarif = report.to_sarif()
 
 | Project | Role | License |
 | --- | --- | --- |
-| **Watchtower** (this repo) | Zero-dependency static scanner for Shadow AI, MCP configs & model checkpoints | Apache-2.0 |
+| **Watchtower** ([PyPI](https://pypi.org/project/watchtower-ai/)) | `pip install watchtower-ai` — Zero-dependency static scanner for Shadow AI, MCP configs & model checkpoints | Apache-2.0 |
 | **[`bastionlab-guard`](https://pypi.org/project/bastionlab-guard/)** (`pip install bastionlab-guard`) | Local CPU-first runtime guardrails for prompts, RAG docs & MCP/shell tool calls | Apache-2.0 |
 | **[Open Security Models](https://huggingface.co/BastionLab)** | `Bastion-Sentinel`, `Bastion-Router` & `Bastion-Shell-Guard` on Hugging Face ([Demo Space](https://huggingface.co/spaces/BastionLab/bastion-sentinel-demo)) | Apache-2.0 |
 | **[Documentation](https://bastionlabsecurity.com/docs)** | SDK reference, CLI guide, MCP policy & CPU benchmarks | — |
