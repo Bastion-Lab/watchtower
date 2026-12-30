@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "watchtower-ai"
+version = "0.1.0"
+description = "Zero-dependency CLI scanner for Shadow AI, model checkpoints, MCP server configs, and hardcoded AI secrets."
+readme = "README.md"
+authors = [
+    { name = "Watchtower Contributors", email = "contributors@users.noreply.github.com" }
+]
+license = { text = "Apache-2.0" }
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+keywords = [
+    "ai-security",
+    "shadow-ai",
+    "mcp",
+    "safetensors",
+    "pickle",
+    "sarif",
+    "supply-chain",
+]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4.0"]
+
+[project.scripts]
+watchtower = "watchtower.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["watchtower*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
